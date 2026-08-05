@@ -34,6 +34,7 @@
 #include <string.h>
 #include <errno.h>
 #include "file.h"
+#include "seqmap.h"
 #include "thstd.h"
 #include "program.h"
 #include "util.h"
@@ -41,7 +42,9 @@
 #include "mygetopt.h"
 
 unsigned int option_version;
+static const char* option_map_file = NULL;
 static _Bool option_label_jumps = 0;
+static seqmap_t* option_ins_names = NULL;
 
 typedef struct {
     uint32_t offset;
@@ -65,6 +68,12 @@ typedef struct {
 } std_pending_fixup_t;
 
 typedef struct {
+    seqmap_t* map;
+    seqmap_t* current;
+    const char* fn;
+} stdmap_state_t;
+
+typedef struct {
     FILE* stream;
     const thstd_t* std;
     const id_format_pair_t* formats;
@@ -74,6 +83,12 @@ typedef struct {
 } std_dump_context_t;
 
 typedef void (*std_dump_stage_func_t)(std_dump_context_t* ctx);
+
+static const char*
+std_get_mapped_ins_name(
+    uint16_t type,
+    char* fallback,
+    size_t fallback_size);
 
 static const std_jump_label_t*
 std_find_jump_label(
@@ -244,6 +259,62 @@ std_script_offset_to_jump_param(
 }
 
 static int
+stdmap_control(
+    stdmap_state_t* state,
+    int linenum,
+    const char* cline)
+{
+    (void)linenum;
+    if (!strcmp(cline, "!ins_names")) {
+        state->current = state->map;
+        return 0;
+    }
+    fprintf(stderr, "%s:%s:%u: unknown control line '%s'\n", argv0, state->fn, linenum, cline);
+    return 1;
+}
+
+static int
+stdmap_set(
+    stdmap_state_t* state,
+    int linenum,
+    const seqmap_entry_t* ent)
+{
+    const char* ptr;
+
+    if (!state->current) {
+        fprintf(stderr, "%s:%s:%u: entry outside of a section\n", argv0, state->fn, linenum);
+        return 1;
+    }
+
+    if (!ent->value || ent->value[0] == '\0') {
+        seqmap_set(state->current, ent);
+        return 0;
+    }
+
+    ptr = ent->value;
+    if ((ptr[0] >= '0' && ptr[0] <= '9') || ptr[0] == '\0') {
+        fprintf(stderr, "%s:%s:%u: '%s' isn't valid identifier\n", argv0, state->fn, linenum, ent->value);
+        return 1;
+    }
+
+    while (*ptr) {
+        if (!(isalnum((unsigned char)*ptr) || *ptr == '_')) {
+            fprintf(stderr, "%s:%s:%u: '%s' isn't valid identifier\n", argv0, state->fn, linenum, ent->value);
+            return 1;
+        }
+        ++ptr;
+    }
+
+    if (!strncmp(ent->value, "ins_", 4)) {
+        fprintf(stderr, "%s:%s:%u: mnemonic can't start with 'ins_'\n", argv0, state->fn, linenum);
+        return 1;
+    }
+
+    seqmap_set(state->current, ent);
+    return 0;
+}
+
+static int
 std_compare_jump_label(
     const void* a,
     const void* b)
@@ -363,8 +434,7 @@ std_dump_stage_emit_script(
             time = instr->time;
         }
 
-        snprintf(fallback_ins_name, sizeof(fallback_ins_name), "ins_%u", instr->type);
-        ins_name = fallback_ins_name;
+        ins_name = std_get_mapped_ins_name(instr->type, fallback_ins_name, sizeof(fallback_ins_name));
         fprintf(ctx->stream, "    %s(", ins_name);
 
         param_size = option_version == 0 ?
@@ -421,6 +491,47 @@ std_dump_stage_emit_script(
     }
 }
 
+static seqmap_t*
+stdmap_load_ins_names(
+    const char* fn)
+{
+    FILE* f;
+    seqmap_t* map;
+    stdmap_state_t state;
+
+    f = fopen(fn, "rb");
+    if (!f) {
+        fprintf(stderr, "%s: couldn't open %s for reading: %s\n", argv0, fn, strerror(errno));
+        exit(1);
+    }
+
+    map = seqmap_new();
+    state.map = map;
+    state.current = map;
+    state.fn = fn;
+    seqmap_load("!stdmap", &state, (seqmap_setfunc_t)stdmap_set, (seqmap_controlfunc_t)stdmap_control, f, fn);
+    fclose(f);
+    return map;
+}
+
+static const char*
+std_get_mapped_ins_name(
+    uint16_t type,
+    char* fallback,
+    size_t fallback_size)
+{
+    seqmap_entry_t* ent;
+
+    if (option_ins_names) {
+        ent = seqmap_get(option_ins_names, type);
+        if (ent && ent->value && ent->value[0])
+            return ent->value;
+    }
+
+    snprintf(fallback, fallback_size, "ins_%u", type);
+    return fallback;
+}
+
 static _Bool
 std_parse_instruction_head(
     char* line,
@@ -460,6 +571,13 @@ std_parse_instruction_head(
             return 0;
         }
         *type = (uint16_t)parsed;
+    } else if (option_ins_names) {
+        seqmap_entry_t* ent = seqmap_find(option_ins_names, name);
+        if (!ent || ent->key < 0 || ent->key > 0xFFFF) {
+            *lparen = '(';
+            return 0;
+        }
+        *type = (uint16_t)ent->key;
     } else {
         *lparen = '(';
         return 0;
@@ -1142,10 +1260,18 @@ std_create(
             if (in_script && std_line_looks_instruction_call(line)) {
                 char head[128];
                 std_get_instruction_head_name(line, head, sizeof(head));
-                fprintf(stderr,
-                        "%s: unknown instruction '%s'\n",
-                        argv0,
-                        head);
+                if (option_ins_names) {
+                    fprintf(stderr,
+                            "%s: unknown instruction '%s' (map: %s)\n",
+                            argv0,
+                            head,
+                            option_map_file ? option_map_file : "<unknown>");
+                } else {
+                    fprintf(stderr,
+                            "%s: unknown instruction '%s' (did you forget -m STDMAP?)\n",
+                            argv0,
+                            head);
+                }
                 exit(1);
             }
 
@@ -1372,10 +1498,11 @@ std_free(
 static void
 print_usage(void)
 {
-    printf("Usage: %s [-V] [-L] [-c | -d VERSION] [INPUT [OUTPUT]]\n"
+    printf("Usage: %s [-V] [-L] [-m STDMAP] [-c | -d VERSION] [INPUT [OUTPUT]]\n"
            "Options:\n", argv0);
     printf("  -V                    display version information and exit\n"
         "  -L                    dump jump labels (@loop_N) for jmp targets\n"
+        "  -m STDMAP             use map file for translating instruction names\n"
            "  -c                    create STD file\n"
            "  -d                    dump STD file\n"
            "VERSION can be:\n"
@@ -1389,7 +1516,7 @@ main(
      int argc,
      char* argv[])
 {
-    const char commands[] = "+:c:d:LV";
+    const char commands[] = "+:c:d:m:LV";
     int command = -1;
 
     FILE* in;
@@ -1412,6 +1539,9 @@ main(
             }
             command = opt;
             version = parse_version(util_optarg);
+            break;
+        case 'm':
+            option_map_file = util_optarg;
             break;
         case 'L':
             option_label_jumps = 1;
@@ -1487,10 +1617,15 @@ main(
             }
         }
 
+        if (option_map_file)
+            option_ins_names = stdmap_load_ins_names(option_map_file);
+
         std = std_read_file(in);
         fclose(in);
         std_dump(out, std);
         std_free(std);
+        seqmap_free(option_ins_names);
+        option_ins_names = NULL;
         fclose(out);
         exit(0);
     case 'c':
@@ -1499,9 +1634,14 @@ main(
             exit(1);
         }
 
+        if (option_map_file)
+            option_ins_names = stdmap_load_ins_names(option_map_file);
+
         std = std_create(argv[0]);
         std_write(std, argv[1]);
         std_free(std);
+        seqmap_free(option_ins_names);
+        option_ins_names = NULL;
         exit(0);
         break;
     default:
